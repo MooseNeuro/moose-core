@@ -431,7 +431,7 @@ class MorphML():
                                 )
                     else:
                         if parametername in ['gmax']:
-                            gmaxval = float(eval(parameter.attrib["value"],{"__builtins__":None},{}))
+                            gmaxval = float(parameter.attrib["value"])
                             self.set_group_compartment_param(cell, cellname, parameter,\
                              'Gbar', Gfactor*gmaxval, self.bio, mechanismname)
                         elif parametername in ['e','erev']:
