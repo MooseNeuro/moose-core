@@ -9,7 +9,7 @@ pymoose_src = [
   'pymoose.cpp',
 ]
 
-python_res = run_command('python', '-c', 'from sysconfig import get_paths as gp; print(gp()["include"])', check: false)
+python_res = run_command(py, '-c', 'from sysconfig import get_paths as gp; print(gp()["include"])', check: false)
 if python_res.returncode() == 0
   inc_dirs = python_res.stdout().strip()
 else

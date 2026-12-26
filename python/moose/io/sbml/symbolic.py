@@ -111,20 +111,27 @@ def analyze(reac, subst):
     except (ValueError, RecursionError):
         return None
 
+    subs, prds, mods = participants(reac)
+    subs = [(s, int(st)) for s, st in subs]
+    prds = [(s, int(st)) for s, st in prds]
+
+    # Generators are decided from the rate law BEFORE substituting numeric
+    # parameter values -- a species whose coefficient happens to evaluate to
+    # exactly zero (e.g. a disabled/dummy reaction with kf=kb=0, both terms
+    # of 'kf*S - kb*P' vanishing identically) must still be recognized as
+    # mass-action with Kf=Kb=0, not silently fall back to a Function just
+    # because substitution made its whole term disappear.
+    spset = set([s for s, _ in subs] + [s for s, _ in prds] + mods)
+    gens = [syms[s] for s in spset if s in syms and syms[s] in expr.free_symbols]
+    if not gens:
+        return None  # zero-order / constant -- left to the caller / fallback
+
     smap = {syms[k]: sp.Float(v) for k, v in subst.items() if k in syms}
     for i in range(kl.getNumParameters()):
         p = kl.getParameter(i)
         smap[syms[p.getId()]] = sp.Float(p.getValue())
     expr = expr.xreplace(smap)
 
-    subs, prds, mods = participants(reac)
-    subs = [(s, int(st)) for s, st in subs]
-    prds = [(s, int(st)) for s, st in prds]
-
-    spset = set([s for s, _ in subs] + [s for s, _ in prds] + mods)
-    gens = [syms[s] for s in spset if s in syms and syms[s] in expr.free_symbols]
-    if not gens:
-        return None  # zero-order / constant -- left to the caller / fallback
     sub_st = {syms[s]: st for s, st in subs if s in syms}
     prd_st = {syms[s]: st for s, st in prds if s in syms}
 
@@ -142,6 +149,17 @@ def _mass_action(expr, gens, sub_st, prd_st, subs, prds):
     terms = poly.terms()
     if len(terms) > 2:
         return None
+    # A coefficient that evaluated to exactly zero (e.g. kf == kb == 0, a
+    # disabled/dummy reaction) collapses sympy's own polynomial to the
+    # trivial term ((0, 0, ...), 0) -- degree 0 in every generator, which
+    # can never match either the forward or backward stoichiometric pattern
+    # below (each requires degree >= 1 in its own substrates/products) and
+    # would otherwise fall through to "unrecognized". Checked before the
+    # per-term loop: still mass-action structurally (gens is non-empty, so
+    # the rate law does reference the declared substrate/product), just
+    # with both rates at 0.
+    if all(_num(coeff) == 0 for _, coeff in terms):
+        return {'kind': 'massaction', 'Kf_val': 0.0, 'Kb_val': 0.0, 'catalysts': set()}
     gidx = {g: i for i, g in enumerate(poly.gens)}
     Kf = Kb = None
     catalysts = set()

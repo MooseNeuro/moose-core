@@ -26,6 +26,57 @@ class SBMLValidationError(Exception):
     pass
 
 
+# ----------------------------------------------------------------------
+# GUI layout (position/color) round-trip -- see writer.py's own matching
+# comment on _write_layout_annotation/_MOOSE_NS for the shape and
+# backward-compatibility rationale.
+# ----------------------------------------------------------------------
+def _read_layout_annotation(sbml_obj):
+    """{'xCord': '1.0', 'yCord': ..., 'bgColor': ..., ...} from a
+    <moose:ModelAnnotation> child of sbml_obj's own <annotation>, or {} if
+    there is none -- same XMLNode-tree walk the old moose.SBML.readSBML
+    used (getObjAnnotation), so a file saved by either writer reads back
+    the same way here."""
+    anno = sbml_obj.getAnnotation()
+    if anno is None:
+        return {}
+    fields = {}
+    for ch in range(anno.getNumChildren()):
+        child = anno.getChild(ch)
+        if child.getPrefix() != 'moose' or child.getName() != 'ModelAnnotation':
+            continue
+        for gch in range(child.getNumChildren()):
+            grandchild = child.getChild(gch)
+            if grandchild.getNumChildren() == 1:
+                fields[grandchild.getName()] = grandchild.getChild(0).toXMLString()
+    return fields
+
+
+def _apply_layout_annotation(sbml_obj, moose_path):
+    fields = _read_layout_annotation(sbml_obj)
+    if not fields:
+        return
+    info = _moose.Annotator(moose_path + '/info')
+    if 'xCord' in fields:
+        info.x = float(fields['xCord'])
+    if 'yCord' in fields:
+        info.y = float(fields['yCord'])
+    if 'bgColor' in fields:
+        info.color = fields['bgColor']
+    if 'textColor' in fields:
+        info.textColor = fields['textColor']
+    if 'width' in fields and 'height' in fields:
+        info.width = float(fields['width'])
+        info.height = float(fields['height'])
+    if fields.get('enzComplex') == '1':
+        # No Enz element exists to nest this pool under post-reload (see
+        # writer.py's matching comment) -- kkit-web's own is_enz_complex()
+        # is taught to recognize this marker (the 'icon' field is otherwise
+        # unused by kkit-web) as a second, non-structural signal to hide
+        # this pool and its edges from the GUI.
+        info.icon = 'enzComplex'
+
+
 class _Context:
     def __init__(self, root, report):
         self.root = root
@@ -41,6 +92,10 @@ class _Context:
         self.rate_targets = set()   # ids on the LHS of a rate rule
         self.subst_factor = units.AVOGADRO
         self.unsupported_xcompt = False  # non-native cross-compartment coupling seen
+        self.member_parent_path = {}  # species/reaction SBML id -> live group path to parent it under
+        self.enz_pairs = []          # [{'formation', 'catalysis', 'enzyme', 'cplx'}], see _identify_enz_pairs
+        self.skip_species = set()    # SBML species ids _create_species must not create as plain pools
+        self.skip_reactions = set()  # SBML reaction ids _create_reactions must not process as plain Reac/MMenz
 
 
 # ----------------------------------------------------------------------
@@ -124,17 +179,151 @@ def _create_compartments(model, ctx):
         sid = comp.getId()
         mesh = _moose.CubeMesh(f'{ctx.root.path}/{sid}')
         mesh.volume = units.volume(comp)
+        _apply_layout_annotation(comp, mesh.path)
         ctx.compartment[sid] = mesh
         ctx.comp_size[sid] = comp.getSize() if comp.isSetSize() else 1.0
         ctx.comp_vol_m3[sid] = mesh.volume
+
+
+# ----------------------------------------------------------------------
+# kkit "groups" (Neutral folders) -- SBML groups package -> ctx.member_parent_path
+# ----------------------------------------------------------------------
+def _group_compartment(gid, members_by_group, model, visited):
+    """The SBML compartment id a group ultimately sits in, inferred from
+    any species/reaction member it has (recursing into nested sub-group
+    members when it has none of its own) -- a <group> has no compartment
+    attribute of its own in the groups package."""
+    if gid in visited:
+        return None
+    visited.add(gid)
+    for ref in members_by_group.get(gid, ()):
+        sp = model.getSpecies(ref)
+        if sp is not None:
+            return sp.getCompartment()
+        r = model.getReaction(ref)
+        if r is not None:
+            for ref_list in (r.getListOfReactants(), r.getListOfProducts()):
+                if ref_list.size() > 0:
+                    sp2 = model.getSpecies(ref_list.get(0).getSpecies())
+                    if sp2 is not None:
+                        return sp2.getCompartment()
+        if ref in members_by_group:
+            comp = _group_compartment(ref, members_by_group, model, visited)
+            if comp is not None:
+                return comp
+    return None
+
+
+def _read_groups(model, ctx):
+    """Reads the SBML groups package (if any) and recreates the live
+    Neutral folder hierarchy it describes, populating
+    ctx.member_parent_path (species/reaction SBML id -> live path of the
+    Neutral it should be created directly under) for _create_species/
+    _create_reactions to consult instead of unconditionally parenting
+    straight to the compartment. See writer.py's _create_groups for the
+    matching write side -- a group's own nesting is expressed exactly like
+    species membership, a <member> idRef pointing at another group's id."""
+    plugin = model.getPlugin('groups')
+    if plugin is None:
+        return
+    groups = [plugin.getGroup(i) for i in range(plugin.getNumGroups())]
+    if not groups:
+        return
+    group_ids = {g.getId() for g in groups}
+    members_by_group = {}
+    parent_group = {}  # member id (species/reaction/group) -> its immediate parent group id
+    for g in groups:
+        refs = [g.getListOfMembers().get(m).getIdRef() for m in range(g.getNumMembers())]
+        members_by_group[g.getId()] = refs
+        for ref in refs:
+            parent_group[ref] = g.getId()
+
+    group_by_id = {g.getId(): g for g in groups}
+    group_path = {}
+
+    def _create_one(gid):
+        if gid in group_path:
+            return group_path[gid]
+        g = group_by_id[gid]
+        parent_gid = parent_group.get(gid)
+        if parent_gid is not None and parent_gid in group_by_id:
+            parent_path = _create_one(parent_gid)
+        else:
+            comp_sid = _group_compartment(gid, members_by_group, model, set())
+            comp = ctx.compartment.get(comp_sid) if comp_sid else None
+            if comp is None:
+                # No locatable compartment (e.g. an empty group with no
+                # species/reaction members anywhere in its subtree) --
+                # falls back to the model root rather than being dropped.
+                parent_path = ctx.root.path
+            else:
+                parent_path = comp.path
+        name = g.getName() or gid
+        neutral = _moose.Neutral(f'{parent_path}/{name}')
+        _apply_layout_annotation(g, neutral.path)
+        group_path[gid] = neutral.path
+        return neutral.path
+
+    for gid in group_ids:
+        _create_one(gid)
+
+    for ref, parent_gid in parent_group.items():
+        if ref not in group_ids:
+            ctx.member_parent_path[ref] = group_path[parent_gid]
+
+
+# ----------------------------------------------------------------------
+# explicit-complex Enz reconstruction -- see writer.py's _emit_enz for the
+# matching write side and the 'enzPair'/'enzyme'/'cplx'/'pairReaction'
+# annotation fields this reads back
+# ----------------------------------------------------------------------
+def _identify_enz_pairs(model, ctx):
+    """Finds formation/catalysis reaction pairs the writer tagged, and
+    populates ctx.enz_pairs/skip_species/skip_reactions so _create_species
+    never creates the complex as a plain top-level species (it is instead
+    created directly under the Enz element _create_enz_pairs builds) and
+    _create_reactions leaves both legs alone rather than also emitting them
+    as plain Reacs. Pure annotation-text lookup -- no live moose state
+    needed yet, so this can run before any species/reactions exist."""
+    seen = set()
+    for r in range(model.getNumReactions()):
+        reac = model.getReaction(r)
+        rid = reac.getId()
+        if rid in seen:
+            continue
+        fields = _read_layout_annotation(reac)
+        if fields.get('enzPair') != 'formation':
+            continue
+        pair_rid = fields.get('pairReaction')
+        partner = model.getReaction(pair_rid) if pair_rid else None
+        if partner is None:
+            continue
+        partner_fields = _read_layout_annotation(partner)
+        if partner_fields.get('enzPair') != 'catalysis':
+            continue
+        enz_sid = fields.get('enzyme')
+        cplx_sid = fields.get('cplx')
+        if not enz_sid or not cplx_sid:
+            continue
+        seen.add(rid)
+        seen.add(pair_rid)
+        ctx.enz_pairs.append({
+            'formation': reac, 'catalysis': partner,
+            'enzyme': enz_sid, 'cplx': cplx_sid,
+        })
+        ctx.skip_species.add(cplx_sid)
+        ctx.skip_reactions.add(rid)
+        ctx.skip_reactions.add(pair_rid)
 
 
 def _create_species(model, ctx):
     for i in range(model.getNumSpecies()):
         sp = model.getSpecies(i)
         sid = sp.getId()
+        if sid in ctx.skip_species:
+            continue
         comp_sid = sp.getCompartment()
-        parent = ctx.compartment[comp_sid]
+        parent_path = ctx.member_parent_path.get(sid, ctx.compartment[comp_sid].path)
         boundary = sp.getBoundaryCondition()
         constant = sp.getConstant()
         # BufPool if the value is held/assigned (constant, boundary, or set by
@@ -142,8 +331,9 @@ def _create_species(model, ctx):
         # rule). A rate rule wins even over boundaryCondition.
         held = (constant or boundary or sid in ctx.assign_targets)
         cls = _moose.BufPool if held and sid not in ctx.rate_targets else _moose.Pool
-        pool = cls(f'{parent.path}/{sid}')
+        pool = cls(f'{parent_path}/{sid}')
         pool.nInit = units.species_ninit(sp, model.getCompartment(comp_sid), ctx.subst_factor)
+        _apply_layout_annotation(sp, pool.path)
         ctx.species[sid] = pool
         ctx.species_info[sid] = {
             'comp': comp_sid,
@@ -392,6 +582,8 @@ def _create_reactions(model, ctx):
     fallback = []
     for r in range(model.getNumReactions()):
         reac = model.getReaction(r)
+        if reac.getId() in ctx.skip_reactions:
+            continue
         if reac.getFast():
             ctx.report.unsupported_add(f'fast reaction {reac.getId()!r} (no QSS handling)')
         home, home_cid = _reaction_home(reac, ctx)
@@ -411,7 +603,15 @@ def _create_reactions(model, ctx):
         if result is None:
             fallback.append(reac)
         elif result['kind'] == 'massaction':
-            mr = _moose.Reac(f'{home.path}/{_reac_id(reac, r)}')
+            reac_id = _reac_id(reac, r)
+            # A plain Reac (or, for an explicit-complex enzyme reconstructed
+            # as two ordinary Reacs -- see writer.py's _emit_enz -- either
+            # stage) is a group's own *direct* member on the write side, so
+            # its SBML id resolves straight through member_parent_path;
+            # MMenz/Enz below are instead parented under their enzyme pool,
+            # which already carries the right placement transitively.
+            parent_path = ctx.member_parent_path.get(reac_id, home.path)
+            mr = _moose.Reac(f'{parent_path}/{reac_id}')
             if xcompt:
                 # Volume-independent number-space constants; fixXreacs preserves
                 # numKf/numKb when it splits the reaction across the junction.
@@ -427,6 +627,7 @@ def _create_reactions(model, ctx):
                 if pool is not None:
                     _moose.connect(mr, 'sub', pool, 'reac', 'OneToOne')
                     _moose.connect(mr, 'prd', pool, 'reac', 'OneToOne')
+            _apply_layout_annotation(reac, mr.path)
             ctx.report.reactions_native += 1
         elif result['kind'] == 'mmenz':
             if result['enzyme'] is None:
@@ -442,6 +643,7 @@ def _create_reactions(model, ctx):
                                            home_cid, ctx)
                 _moose.connect(enzpool, 'nOut', mm, 'enzDest')
                 _wire(mm, reac, ctx)
+                _apply_layout_annotation(reac, mm.path)
                 ctx.report.reactions_native += 1
             else:
                 fallback.append(reac)
@@ -491,7 +693,131 @@ def _build_fallback_functions(reactions, ctx):
         pool = ctx.species[sid]
         fn = _make_function(f'{pool.path}/dot', expr, inputs)
         _moose.connect(fn, 'valueOut', pool, 'increment')
+        # fn is a new object with no annotation of its own; borrow the
+        # position of whichever contributing reaction it was built from
+        # (first one, arbitrarily, if several) so it doesn't default to (0, 0).
+        _apply_layout_annotation(terms[0][1], fn.path)
         ctx.report.reactions_function += 1
+
+
+def _wire_enz_subprd(enz_elem, subs, prds, ctx):
+    """Like _wire, but takes pre-filtered (species_id, stoichiometry) lists
+    (the enzyme and complex already excluded) rather than re-deriving them
+    from the reaction, since an enz pair's substrates/products come from
+    two different reactions (formation/catalysis) with the enzyme and
+    complex species filtered out of each -- see _create_enz_pairs."""
+    for field, refs in (('sub', subs), ('prd', prds)):
+        for sid, st in refs:
+            pool = ctx.species.get(sid)
+            if pool is not None:
+                for _ in range(int(st)):
+                    _moose.connect(enz_elem, field, pool, 'reac', 'OneToOne')
+
+
+def _enz_base_name(reac):
+    """Recovers the original moose Enz element's own name from the
+    formation reaction's SBML name (e.g. 'CaM_act_305 complex formation'
+    -> 'CaM_act_305') -- see writer.py's _emit_enz, which derives both the
+    formation/catalysis reactions' names from it. Falls back to the
+    reaction's own id (through the usual SBML-id sanitization/dedup) if no
+    name was set."""
+    name = reac.getName()
+    suffix = ' complex formation'
+    if name and name.endswith(suffix):
+        return name[:-len(suffix)]
+    return reac.getId()
+
+
+def _create_enz_pairs(model, ctx):
+    """Reassembles each formation/catalysis pair _identify_enz_pairs found
+    into a real moose Enz (+ its complex pool, nested under it exactly like
+    a live-built one -- see moose_graph.is_enz_complex's own structural
+    check), instead of the two independent Reacs the generic 'massaction'
+    path would otherwise produce for them."""
+    for pair in ctx.enz_pairs:
+        formation, catalysis = pair['formation'], pair['catalysis']
+        enz_sid, cplx_sid = pair['enzyme'], pair['cplx']
+        enzpool = ctx.species.get(enz_sid)
+        if enzpool is None:
+            ctx.report.unsupported_add(
+                f'enz pair {formation.getId()!r}/{catalysis.getId()!r}: '
+                f'enzyme species {enz_sid!r} not found; left unreconstructed')
+            continue
+
+        if formation.getKineticLaw() is None or catalysis.getKineticLaw() is None:
+            ctx.report.unsupported_add(
+                f'enz pair {formation.getId()!r}/{catalysis.getId()!r}: missing kinetic law')
+            continue
+
+        # normalize()'s own promoteLocalParameters step (run once, early in
+        # read()) has already renamed each local parameter to
+        # '{reaction_id}_{param_id}' on the model's global parameter list
+        # by the time this runs -- see ctx.const_param, built by
+        # _create_parameters from exactly that list.
+        def _promoted_param(reac, pid):
+            return ctx.const_param.get(f'{reac.getId()}_{pid}')
+
+        k1_raw = _promoted_param(formation, 'k1')
+        k3_raw = _promoted_param(catalysis, 'k3')
+        if k1_raw is None or k3_raw is None:
+            ctx.report.unsupported_add(
+                f'enz pair {formation.getId()!r}/{catalysis.getId()!r}: missing k1/k3 parameter')
+            continue
+        k2_raw = _promoted_param(formation, 'k2') if formation.getReversible() else 0.0
+
+        f_subs, _, _ = participants(formation)
+        _, c_prds, _ = participants(catalysis)
+        subs = [(sid, st) for sid, st in f_subs if sid != enz_sid]
+        prds = [(sid, st) for sid, st in c_prds if sid != enz_sid]
+
+        # Inverts writer.py's e.k1 * AVOGADRO**(order_sub-1) scaling (k2/k3
+        # are plain, unscaled first-order rate constants). Always enzyme +
+        # substrates, regardless of whether E is a modifier or reactant --
+        # the rate law itself (k1*E*S...) always multiplies by E's own
+        # amount either way; see writer.py's matching comment on
+        # _emit_enz's own order_sub.
+        order_sub = 1 + sum(int(st) for _, st in subs)
+        k1 = k1_raw / (units.AVOGADRO ** (order_sub - 1))
+
+        enz_elem = _moose.Enz(f'{enzpool.path}/{_enz_base_name(formation)}')
+        # Enz (unlike MMenz, which pairs nOut/enzDest) has its own uniform
+        # sub/prd/enz/cplx SharedFinfo pattern -- the enzyme and complex
+        # pools both connect through the generic pool-side 'reac' field,
+        # exactly like _wire_enz_subprd's sub/prd connections below
+        # (verified directly against Enz's own getFieldNames('sharedFinfo')).
+        _moose.connect(enz_elem, 'enz', enzpool, 'reac', 'OneToOne')
+
+        cplx_sp = model.getSpecies(cplx_sid)
+        cplx_pool = _moose.Pool(f'{enz_elem.path}/{cplx_sid}')
+        if cplx_sp is not None:
+            comp_sid = cplx_sp.getCompartment()
+            cplx_pool.nInit = units.species_ninit(
+                cplx_sp, model.getCompartment(comp_sid), ctx.subst_factor)
+            _apply_layout_annotation(cplx_sp, cplx_pool.path)
+            ctx.species_info[cplx_sid] = {
+                'comp': comp_sid,
+                'substance_units': cplx_sp.getHasOnlySubstanceUnits(),
+                'boundary': cplx_sp.getBoundaryCondition(),
+                'constant': cplx_sp.getConstant(),
+            }
+        ctx.species[cplx_sid] = cplx_pool
+        _moose.connect(enz_elem, 'cplx', cplx_pool, 'reac', 'OneToOne')
+
+        _wire_enz_subprd(enz_elem, subs, prds, ctx)
+        # k1/k2/k3 set only after every sub/prd/enz/cplx connection exists:
+        # Enz resolves its own enclosing mesh (and hence the volume its
+        # k1<->concK1 conversion uses) off those connections, so assigning
+        # k1 any earlier -- before the enzyme/complex/substrate pools are
+        # wired up -- silently computes it against the wrong (apparently
+        # unit, pre-resolution) volume (verified directly: assigning before
+        # wiring reads back off by exactly one factor of AVOGADRO*volume).
+        # k3 and k2 are also set before k1 regardless, since k1's own setter
+        # is the one that depends on k2/k3 already being final.
+        enz_elem.k3 = k3_raw
+        enz_elem.k2 = k2_raw
+        enz_elem.k1 = k1
+        _apply_layout_annotation(formation, enz_elem.path)
+        ctx.report.reactions_native += 1
 
 
 def _create_rules(model, ctx):
@@ -523,11 +849,13 @@ def _create_rules(model, ctx):
             expr = body if scale == 1.0 else f'{scale!r}*({body})'
             fn = _make_function(f'{target.path}/assign', expr, inputs)
             _moose.connect(fn, 'valueOut', target, 'setN')
+            _apply_layout_annotation(rule, fn.path)
             ctx.report.assignment_rules += 1
         elif rule.isRate():
             expr = body if scale == 1.0 else f'{scale!r}*({body})'
             fn = _make_function(f'{target.path}/rate', expr, inputs)
             _moose.connect(fn, 'valueOut', target, 'increment')
+            _apply_layout_annotation(rule, fn.path)
             ctx.report.rate_rules += 1
 
 
@@ -717,8 +1045,11 @@ def read(filepath, loadpath=None, solver='gsl', validate=True):
 
     _classify_rules(model, ctx)
     _create_compartments(model, ctx)
+    _read_groups(model, ctx)
+    _identify_enz_pairs(model, ctx)
     _create_species(model, ctx)
     _create_parameters(model, ctx)
+    _create_enz_pairs(model, ctx)
     _read_diffusion(model, ctx)
     _create_reactions(model, ctx)
     _create_rules(model, ctx)

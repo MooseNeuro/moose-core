@@ -99,7 +99,7 @@ def mooseReadSBML2(filepath, loadpath=None, solver="gsl", validate=False):
     return element
 
 
-def mooseWriteSBML2(modelpath, filepath):
+def mooseWriteSBML2(modelpath, filepath, **options):
     """Write the model under ``modelpath`` to ``filepath`` as SBML with the
     moose.io.sbml writer (inner helper function for moose.writeSBML()).
 
@@ -108,6 +108,12 @@ def mooseWriteSBML2(modelpath, filepath):
     floating-point precision. Any construct it cannot represent faithfully
     is recorded rather than silently dropped -- see the returned handler's
     ``report`` (also logged at WARNING level here if non-empty).
+
+    ``**options``: forwarded verbatim to ``moose.io.sbml.writer.write()``
+    -- currently ``notes`` (native SBML model notes) and
+    ``extra_annotation`` (a complete, already-namespaced model-level
+    annotation block an application-level caller wants to ride through
+    unchanged, e.g. kkit-web's own ``kkit:`` tags).
     """
     global sbml2Import_, sbml2Error_
     if not sbml2Import_:
@@ -115,7 +121,7 @@ def mooseWriteSBML2(modelpath, filepath):
             "moose.io.sbml could not be loaded because of '%s'" % sbml2Error_
         )
     handler = _SBMLHandler()
-    element = handler.write(modelpath, filepath)
+    element = handler.write(modelpath, filepath, **options)
     if handler.report is not None and not handler.report.fully_supported:
         logger_.warning(handler.report.summary())
     return element
