@@ -61,6 +61,8 @@ def _normalize_solver(solverclass):
         return "gssa"
     if sc in ["gsl", "deterministic", "rungekutta", "rk5", "rk"]:
         return "gsl"
+    if sc in ["lsoda"]:
+        return "lsoda"
     return "ee"
 
 
