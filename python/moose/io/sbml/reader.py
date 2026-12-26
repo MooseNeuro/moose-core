@@ -9,6 +9,7 @@
 
 import os
 import re
+from xml.sax.saxutils import unescape as _xml_unescape
 
 import libsbml
 from moose import _moose
@@ -68,6 +69,12 @@ def _apply_layout_annotation(sbml_obj, moose_path):
     if 'width' in fields and 'height' in fields:
         info.width = float(fields['width'])
         info.height = float(fields['height'])
+    if 'notes' in fields:
+        # libsbml's XMLNode.toXMLString() re-escapes quotes/apostrophes in
+        # text content (beyond the bare &/</> _write_layout_annotation
+        # itself escapes), so undo that here too.
+        info.notes = _xml_unescape(
+            fields['notes'], {'&quot;': '"', '&apos;': "'"})
     if fields.get('enzComplex') == '1':
         # No Enz element exists to nest this pool under post-reload (see
         # writer.py's matching comment) -- kkit-web's own is_enz_complex()

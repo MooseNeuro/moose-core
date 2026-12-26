@@ -63,6 +63,7 @@ Limitations
 """
 
 import re
+from xml.sax.saxutils import escape as _xml_escape
 
 import libsbml
 import moose
@@ -107,6 +108,8 @@ def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
             fields.append(('textColor', info.textColor))
         if info.width and info.height:
             fields += [('width', repr(info.width)), ('height', repr(info.height))]
+        if info.notes:
+            fields.append(('notes', _xml_escape(info.notes)))
     if extra_fields:
         fields += list(extra_fields)
     if not fields:
