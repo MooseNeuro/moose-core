@@ -78,19 +78,23 @@ _ID_RE = re.compile(r'[^A-Za-z0-9_]')
 _TOKEN_RE = re.compile(r'\bx(\d+)\b')
 
 # ----------------------------------------------------------------------
-# GUI layout (position/color) round-trip
+# GUI layout (position/size/color) round-trip
 # ----------------------------------------------------------------------
-# Every compartment/species/reaction optionally carries a moose.Annotator
-# child ("<path>/info") holding x/y/color/textColor (and, for a
-# compartment, width/height) -- purely GUI metadata with no bearing on
-# simulation, but worth round-tripping faithfully so a model saved from a
-# GUI and reloaded still looks the way it was left. Written/read in the
-# same "moose" namespace and <moose:ModelAnnotation> shape the old
-# moose.SBML.writeSBML/readSBML (pre-moose.io.sbml) used, so a file this
-# writes is still readable by anything expecting that shape, and -- read
-# side -- a file saved by THAT older writer still restores correctly
-# here.
+# Every compartment/species/reaction/group/rule-target optionally carries
+# a moose.Annotator child ("<path>/info") holding x/y/color/textColor/
+# width/height -- purely GUI metadata with no bearing on simulation, but
+# worth round-tripping faithfully so a model saved from a GUI and
+# reloaded still looks the way it was left. Written as standard SBML
+# Layout (position/size, via a glyph per object) + Render (fill/stroke
+# color, via a Style keyed to that glyph's id) -- the canonical
+# mechanism for this, readable by any Layout/Render-aware tool (COPASI
+# is a reference implementation of both), not just moose -- rather than
+# the old custom moose:xCord/yCord/bgColor/... annotation fields this
+# replaces. reader.py still falls back to reading that old shape for a
+# file saved before this migration.
 _MOOSE_NS = 'http://www.moose.ncbs.res.in'
+_LAYOUT_NS = 'http://www.sbml.org/sbml/level3/version1/layout/version1'
+_RENDER_NS = 'http://www.sbml.org/sbml/level3/version1/render/version1'
 
 
 def _wrap_notes_xhtml(text):
@@ -103,28 +107,151 @@ def _wrap_notes_xhtml(text):
     return f'<notes><body xmlns="http://www.w3.org/1999/xhtml"><p>{escaped}</p></body></notes>'
 
 
-def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
+def _any_colored(root):
+    """True if ANY object anywhere under root has a GUI color set -- used
+    once, up front, to decide whether the 'render' package needs
+    registering at all (same gating pattern as 'spatial'/'groups'
+    already use for their own conditional needs)."""
+    for elem in _moose.wildcardFind(root.path + '/##'):
+        info_path = moose.element(elem).path + '/info'
+        if _moose.exists(info_path):
+            info = moose.element(info_path)
+            if info.color or info.textColor:
+                return True
+    return False
+
+
+def _create_glyph(mdl, sbml_obj):
+    """A Layout-package glyph representing sbml_obj -- the specific glyph
+    type mirrors sbml_obj's own SBML type (compartment/species/reaction),
+    since each of those has a dedicated glyph class with its own id-typed
+    reference attribute; anything else (a Group, or a Rule representing a
+    Function-driven pool/enzyme) uses a GeneralGlyph instead, referenced
+    by id if sbml_obj has one (Group) or by metaid if not (Rule -- SBML
+    Core gives Rule no id attribute at all, only metaid, so one is
+    manufactured here the first time it's needed)."""
+    typecode = sbml_obj.getTypeCode()
+    glyph_id = mdl.ids.make('glyph_' + (sbml_obj.getId() if sbml_obj.isSetId() else 'rule'))
+    if typecode == libsbml.SBML_COMPARTMENT:
+        g = mdl.layout.createCompartmentGlyph()
+        g.setCompartmentId(sbml_obj.getId())
+    elif typecode == libsbml.SBML_SPECIES:
+        g = mdl.layout.createSpeciesGlyph()
+        g.setSpeciesId(sbml_obj.getId())
+        mdl.species_glyph_id[sbml_obj.getId()] = glyph_id
+    elif typecode == libsbml.SBML_REACTION:
+        g = mdl.layout.createReactionGlyph()
+        g.setReactionId(sbml_obj.getId())
+        if _add_species_reference_glyphs(g, sbml_obj, mdl) == 0:
+            # A <reactionGlyph> needs at least one real
+            # speciesReferenceGlyph to be valid (verified directly) --
+            # only possible here if every one of this reaction's own
+            # participants happens to lack its own Annotator (species
+            # normally always have one in real kkit-web models), so drop
+            # the just-created, now-invalid glyph rather than write a
+            # file that fails strict SBML validation.
+            idx = mdl.layout.getNumReactionGlyphs() - 1
+            mdl.layout.getListOfReactionGlyphs().remove(idx)
+            return None
+    else:
+        g = mdl.layout.createGeneralGlyph()
+        if sbml_obj.isSetId():
+            g.setReferenceId(sbml_obj.getId())
+        else:
+            if not sbml_obj.isSetMetaId():
+                sbml_obj.setMetaId(mdl.ids.make('meta_rule'))
+            g.setMetaIdRef(sbml_obj.getMetaId())
+    g.setId(glyph_id)
+    return g
+
+
+def _add_species_reference_glyphs(glyph, reaction, mdl):
+    """A <reactionGlyph> is only valid with a (possibly single-element)
+    listOfSpeciesReferenceGlyphs present (verified directly via
+    checkConsistency() -- a bare boundingBox alone is accepted by a plain
+    parse but rejected by full validation), one per participant, each
+    naming its own SpeciesGlyph (not the species itself) and a role.
+    Returns how many were actually added: normally every participant (a
+    species always has its own SpeciesGlyph here, written before any
+    reaction) but possibly zero, if every one of them happens to lack its
+    own Annotator (no real kkit-web model does that, but a model built
+    directly in Python without ever touching the GUI could) -- the caller
+    (_create_glyph) handles that degenerate case."""
+    roles = (
+        (reaction.getListOfReactants(), libsbml.SPECIES_ROLE_SUBSTRATE),
+        (reaction.getListOfProducts(), libsbml.SPECIES_ROLE_PRODUCT),
+        (reaction.getListOfModifiers(), libsbml.SPECIES_ROLE_MODIFIER),
+    )
+    added = 0
+    for refs, role in roles:
+        for i in range(refs.size()):
+            ref = refs.get(i)
+            glyph_id = mdl.species_glyph_id.get(ref.getSpecies())
+            if glyph_id is None:
+                continue
+            srg = glyph.createSpeciesReferenceGlyph()
+            srg.setId(mdl.ids.make('srg'))
+            srg.setSpeciesGlyphId(glyph_id)
+            srg.setRole(role)
+            added += 1
+    return added
+
+
+def _write_style(mdl, glyph_id, bg_color, text_color):
+    """fill = bgColor, stroke = textColor on a RenderGroup Style keyed to
+    glyph_id -- one shared LocalRenderInformation block per model (made
+    lazily, on the first object that actually has a color), since nearly
+    every real kkit-web model either has no colors set anywhere or has
+    many, never just one."""
+    if mdl.render_info is None:
+        rplug = mdl.layout.getPlugin('render')
+        mdl.render_info = rplug.createLocalRenderInformation()
+        mdl.render_info.setId(mdl.ids.make('renderInfo'))
+    style = mdl.render_info.createLocalStyle()
+    style.setId(mdl.ids.make('style_' + glyph_id))
+    style.addId(glyph_id)
+    group = style.createGroup()
+    if bg_color:
+        group.setFill(bg_color)
+    if text_color:
+        group.setStroke(text_color)
+
+
+def _write_glyph_and_style(sbml_obj, moose_path, mdl):
     info_path = moose_path + '/info'
-    fields = []
-    if _moose.exists(info_path):
-        info = moose.element(info_path)
-        # Numeric fields use repr() for full float precision (str() can
-        # truncate); color fields are already plain strings, so repr() would
-        # wrongly wrap them in quotes.
-        fields = [('xCord', repr(info.x)), ('yCord', repr(info.y))]
-        if info.color:
-            fields.append(('bgColor', info.color))
-        if info.textColor:
-            fields.append(('textColor', info.textColor))
-        if info.width and info.height:
-            fields += [('width', repr(info.width)), ('height', repr(info.height))]
-        if info.notes:
-            sbml_obj.setNotes(_wrap_notes_xhtml(info.notes))
-    if extra_fields:
-        fields += list(extra_fields)
-    if not fields:
+    if not _moose.exists(info_path):
         return
-    body = ''.join(f'<moose:{name}>{value}</moose:{name}>' for name, value in fields)
+    info = moose.element(info_path)
+    if info.notes:
+        sbml_obj.setNotes(_wrap_notes_xhtml(info.notes))
+    glyph = _create_glyph(mdl, sbml_obj)
+    if glyph is None:
+        return
+    # 0 here (never explicitly set, e.g. true of every species/reaction
+    # glyph in current practice -- only compartments/groups get a real
+    # size from kkit-web) is spec-valid (verified directly) and, unlike
+    # some arbitrary nonzero default, preserves the old custom
+    # annotation's own "no width/height field at all means unset" signal
+    # faithfully -- kkit-web's own effectiveContainerBox relies on
+    # `width > 0 || height > 0` specifically to mean "has a real stored
+    # size" vs. "auto-fit around children," so a fake nonzero default
+    # here would silently break that distinction for every compartment/
+    # group that never had an explicit size.
+    glyph.setBoundingBox(libsbml.BoundingBox(
+        mdl.layout_ns, glyph.getId() + '_bb', info.x, info.y, info.width, info.height))
+    if info.color or info.textColor:
+        _write_style(mdl, glyph.getId(), info.color, info.textColor)
+
+
+def _write_extra_annotation(sbml_obj, extra_fields):
+    """Structural, reader-required markers with no canonical SBML home
+    (enzComplex/enzPair/enzyme/cplx/pairReaction -- see _create_enz's own
+    comment on why the reader needs these to reassemble an Enz pair) --
+    NOT GUI metadata, so unrelated to the Layout/Render migration above;
+    still the old custom moose:ModelAnnotation shape, same as before."""
+    if not extra_fields:
+        return
+    body = ''.join(f'<moose:{name}>{value}</moose:{name}>' for name, value in extra_fields)
     sbml_obj.appendAnnotation(f'<moose:ModelAnnotation>{body}</moose:ModelAnnotation>')
 
 
@@ -154,13 +281,17 @@ class _Ids:
 class _Model:
     """Bookkeeping shared across the write passes."""
 
-    def __init__(self, sbml_model, report):
+    def __init__(self, sbml_model, report, layout, layout_ns):
         self.sbml = sbml_model
         self.report = report
         self.ids = _Ids()
         self.compartment_id = {}   # moose ChemCompt path -> SBML compartment id
         self.species_id = {}       # moose Pool/BufPool path -> SBML species id
         self.reaction_id = {}      # moose Reac/MMenz/Enz path -> SBML reaction id (Enz: list of 1-2)
+        self.layout = layout
+        self.layout_ns = layout_ns
+        self.render_info = None    # lazily-created shared LocalRenderInformation
+        self.species_glyph_id = {}  # SBML species id -> its own SpeciesGlyph id
 
 
 # ----------------------------------------------------------------------
@@ -179,7 +310,7 @@ def _create_compartments(root, mdl):
         sc.setSpatialDimensions(3)
         sc.setSize(c.volume)
         sc.setConstant(True)
-        _write_layout_annotation(sc, c.path)
+        _write_glyph_and_style(sc, c.path, mdl)
         mdl.compartment_id[c.path] = sid
         mdl.report.compartments += 1
 
@@ -209,7 +340,9 @@ def _create_species(root, mdl):
         # mark it explicitly here for the reader to recreate the same
         # "don't display this" signal some other way.
         is_cplx = p.parent is not None and 'Enz' in p.parent.className
-        _write_layout_annotation(sp, p.path, extra_fields=[('enzComplex', '1')] if is_cplx else None)
+        _write_glyph_and_style(sp, p.path, mdl)
+        if is_cplx:
+            _write_extra_annotation(sp, [('enzComplex', '1')])
         mdl.species_id[p.path] = sid
         mdl.report.species += 1
 
@@ -357,7 +490,7 @@ def _emit_reac(r, sub_order, sub_count, prd_order, prd_count, mdl):
     reaction.setReversible(reversible)
 
     if _set_kinetic_law(reaction, formula, params, mdl):
-        _write_layout_annotation(reaction, r.path)
+        _write_glyph_and_style(reaction, r.path, mdl)
         mdl.reaction_id[r.path] = rid
         mdl.report.reactions += 1
 
@@ -404,7 +537,7 @@ def _emit_mmenz(e, enz, sub_order, sub_count, prd_order, prd_count, mdl):
     params = [('kcat', e.kcat), ('Km', e.Km * enz.volume)]
 
     if _set_kinetic_law(reaction, formula, params, mdl):
-        _write_layout_annotation(reaction, e.path)
+        _write_glyph_and_style(reaction, e.path, mdl)
         mdl.reaction_id[e.path] = rid
         mdl.report.enz_reactions += 1
 
@@ -525,11 +658,13 @@ def _emit_enz(e, enz, cplx, sub_order, sub_count, prd_order, prd_count, mdl):
     # enzyme/complex ids) so a pair survives even if normalize() or some
     # other SBML tool reorders reactions.
     if ok1:
-        _write_layout_annotation(formation, e.path, extra_fields=[
+        _write_glyph_and_style(formation, e.path, mdl)
+        _write_extra_annotation(formation, [
             ('enzPair', 'formation'), ('enzyme', sid_of[enz.path]),
             ('cplx', sid_of[cplx.path]), ('pairReaction', catalysis_id)])
     if ok2:
-        _write_layout_annotation(catalysis, e.path, extra_fields=[
+        _write_glyph_and_style(catalysis, e.path, mdl)
+        _write_extra_annotation(catalysis, [
             ('enzPair', 'catalysis'), ('enzyme', sid_of[enz.path]),
             ('cplx', sid_of[cplx.path]), ('pairReaction', formation_id)])
     stage_ids = [sid for ok, sid in
@@ -624,7 +759,7 @@ def _create_rules(root, mdl):
             rule.setMath(math)
             species.setBoundaryCondition(True)
             species.setConstant(False)
-            _write_layout_annotation(rule, rate_fns[0].path)
+            _write_glyph_and_style(rule, rate_fns[0].path, mdl)
             mdl.report.rate_rules += 1
         elif assign_fns:
             formula = _function_formula(assign_fns[0], mdl)
@@ -641,7 +776,7 @@ def _create_rules(root, mdl):
             rule.setMath(math)
             species.setBoundaryCondition(True)
             species.setConstant(False)
-            _write_layout_annotation(rule, assign_fns[0].path)
+            _write_glyph_and_style(rule, assign_fns[0].path, mdl)
             mdl.report.assignment_rules += 1
 
 
@@ -687,7 +822,7 @@ def _create_groups(root, mdl):
         grp.setId(group_id[g.path])
         grp.setName(g.name)
         grp.setKind('collection')
-        _write_layout_annotation(grp, g.path)
+        _write_glyph_and_style(grp, g.path, mdl)
         sbml_group[g.path] = grp
 
     def _add_member(grp, sid):
@@ -770,14 +905,20 @@ def write(modelpath, filepath, report=None, notes=None, extra_annotation=None,
     has_groups = any(
         _moose.wildcardFind(moose.element(comp).path + '/##[CLASS=Neutral]')
         for comp in _moose.wildcardFind(root.path + '/##[0][ISA=ChemCompt]'))
+    # 'render' is gated on an actual need (same reasoning as 'spatial'/
+    # 'groups' below) -- 'layout' is registered unconditionally: almost
+    # every real kkit-web model has position data on nearly everything,
+    # and an unused Layout block (zero glyphs) is harmless either way.
+    has_colors = _any_colored(root)
     xmlns = libsbml.SBMLNamespaces(3, 1)
-    # Registered unconditionally (unlike 'spatial'/'groups', which are real
-    # libsbml packages with their own plugins, gated behind an actual
-    # need) -- 'moose' is a plain custom annotation namespace, declared the
-    # same way the old moose.SBML.writeSBML did, so every
-    # _write_layout_annotation call below resolves its own <moose:...>
-    # tags correctly regardless of what else is in the model.
+    # Registered unconditionally (unlike 'spatial'/'groups'/'render',
+    # which are real libsbml packages with their own plugins, gated
+    # behind an actual need) -- 'moose' is a plain custom annotation
+    # namespace, declared the same way the old moose.SBML.writeSBML did,
+    # so every _write_extra_annotation call below resolves its own
+    # <moose:...> tags correctly regardless of what else is in the model.
     xmlns.addNamespace(_MOOSE_NS, 'moose')
+    xmlns.addNamespace(_LAYOUT_NS, 'layout')
     if diffusive:
         # Must be registered before the document is constructed (mirrors
         # writeSBML.py's 'groups' package registration): a namespace added
@@ -785,16 +926,21 @@ def write(modelpath, filepath, report=None, notes=None, extra_annotation=None,
         xmlns.addNamespace(_SPATIAL_NS, 'spatial')
     if has_groups:
         xmlns.addNamespace(_GROUPS_NS, 'groups')
+    if has_colors:
+        xmlns.addNamespace(_RENDER_NS, 'render')
     doc = libsbml.SBMLDocument(xmlns)
     if diffusive:
         # The spatial package spec mandates required="true" (it changes the
         # model's meaning), unlike most L3 packages.
         doc.setPackageRequired('spatial', True)
+    doc.setPackageRequired('layout', False)
     if has_groups:
         # Groups package: purely a membership list, no bearing on the
         # model's actual meaning to a non-aware tool -- required="false",
         # matching the old moose.SBML.writeSBML.
         doc.setPackageRequired('groups', False)
+    if has_colors:
+        doc.setPackageRequired('render', False)
     model = doc.createModel()
     model.setId(_ID_RE.sub('_', root.name) or 'model')
     model.setTimeUnits('second')
@@ -810,7 +956,15 @@ def write(modelpath, filepath, report=None, notes=None, extra_annotation=None,
     u.setMultiplier(1)
     model.setVolumeUnits('m3')
 
-    mdl = _Model(model, report)
+    layout_ns = libsbml.LayoutPkgNamespaces(3, 1, 1)
+    layout = model.getPlugin('layout').createLayout()
+    layout.setId('layout1')
+    # Advisory only (no reader, moose's own or otherwise, depends on it
+    # being accurate) -- a fixed, generous default rather than a real
+    # bounding-box-of-everything computation.
+    layout.setDimensions(libsbml.Dimensions(layout_ns, 1000, 1000))
+
+    mdl = _Model(model, report, layout, layout_ns)
     _create_compartments(root, mdl)
     _create_species(root, mdl)
     if diffusive:
