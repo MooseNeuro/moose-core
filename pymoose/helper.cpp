@@ -489,6 +489,12 @@ nb::object createDestFunction(const ObjId &oid, const Finfo *finfo)
         DEST_FUNC_2(ObjId, ObjId, types)
         DEST_FUNC_2(Id, double, types)
         DEST_FUNC_2(vector<double>, string, types)
+        DEST_FUNC_2(vector<ObjId>, double, types)
+        DEST_FUNC_2(int, int, types)
+        DEST_FUNC_2(vector<unsigned int>, vector<unsigned int>, types)
+        DEST_FUNC_2(double, bool, types)
+        DEST_FUNC_2(unsigned int, vector<unsigned int>, types)
+        DEST_FUNC_2(Id, ObjId, types)
     }
 #undef DEST_FUNC_2
 
@@ -517,6 +523,9 @@ nb::object createDestFunction(const ObjId &oid, const Finfo *finfo)
         DEST_FUNC_3(string, string, string, types)
         DEST_FUNC_3(vector<unsigned int>, vector<unsigned int>,
                     vector<unsigned int>, types)
+        DEST_FUNC_3(double, double, unsigned int, types)
+        DEST_FUNC_3(vector<double>, vector<Id>, vector<unsigned int>, types)
+        DEST_FUNC_3(vector<Id>, vector<Id>, vector<unsigned int>, types)
     }
 #undef DEST_FUNC_3
 
@@ -543,6 +552,7 @@ nb::object createDestFunction(const ObjId &oid, const Finfo *finfo)
     DEST_FUNC_4(string, int, int, char, types)
     DEST_FUNC_4(string, string, unsigned int, unsigned int, types)
     DEST_FUNC_4(unsigned int, unsigned int, Id, unsigned int, types)
+    DEST_FUNC_4(double, double, double, double, types)
 #undef DEST_FUNC_4
 
     throw nb::type_error(("Unsupported DestFinfo type: " + rttiType).c_str());
