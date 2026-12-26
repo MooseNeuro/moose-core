@@ -53,11 +53,34 @@ def _read_layout_annotation(sbml_obj):
     return fields
 
 
+_NOTES_BODY_RE = re.compile(r'<body[^>]*>\s*<p>(.*?)</p>\s*</body>', re.DOTALL)
+
+
+def _read_notes_text(sbml_obj):
+    """Plain text from sbml_obj's own native <notes> (the XHTML-wrapped
+    shape writer.py's _wrap_notes_xhtml produces), or '' if there is none
+    -- see writer.py's own matching comment for why per-object notes live
+    in native <notes>, not the custom moose:ModelAnnotation block."""
+    notes_xml = sbml_obj.getNotesString()
+    if not notes_xml:
+        return ''
+    m = _NOTES_BODY_RE.search(notes_xml)
+    if not m:
+        return ''
+    # libsbml re-escapes quotes/apostrophes in notes text beyond the bare
+    # &/</> the writer itself escapes, so undo that here too.
+    return _xml_unescape(
+        m.group(1).replace('<br/>', '\n'), {'&quot;': '"', '&apos;': "'"})
+
+
 def _apply_layout_annotation(sbml_obj, moose_path):
     fields = _read_layout_annotation(sbml_obj)
-    if not fields:
+    notes_text = _read_notes_text(sbml_obj)
+    if not fields and not notes_text:
         return
     info = _moose.Annotator(moose_path + '/info')
+    if notes_text:
+        info.notes = notes_text
     if 'xCord' in fields:
         info.x = float(fields['xCord'])
     if 'yCord' in fields:
@@ -69,12 +92,6 @@ def _apply_layout_annotation(sbml_obj, moose_path):
     if 'width' in fields and 'height' in fields:
         info.width = float(fields['width'])
         info.height = float(fields['height'])
-    if 'notes' in fields:
-        # libsbml's XMLNode.toXMLString() re-escapes quotes/apostrophes in
-        # text content (beyond the bare &/</> _write_layout_annotation
-        # itself escapes), so undo that here too.
-        info.notes = _xml_unescape(
-            fields['notes'], {'&quot;': '"', '&apos;': "'"})
     if fields.get('enzComplex') == '1':
         # No Enz element exists to nest this pool under post-reload (see
         # writer.py's matching comment) -- kkit-web's own is_enz_complex()

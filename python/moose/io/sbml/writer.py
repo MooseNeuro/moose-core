@@ -93,6 +93,16 @@ _TOKEN_RE = re.compile(r'\bx(\d+)\b')
 _MOOSE_NS = 'http://www.moose.ncbs.res.in'
 
 
+def _wrap_notes_xhtml(text):
+    """Plain text -> a valid SBML <notes> element (an XHTML fragment, as
+    the spec requires). Every SBase (species/reaction/compartment/...) has
+    its own native notes child -- this is the canonical place for
+    free-text notes, not a custom annotation field, so a file this writes
+    is directly readable by any SBML-aware tool, not just moose."""
+    escaped = _xml_escape(text).replace('\n', '<br/>')
+    return f'<notes><body xmlns="http://www.w3.org/1999/xhtml"><p>{escaped}</p></body></notes>'
+
+
 def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
     info_path = moose_path + '/info'
     fields = []
@@ -109,7 +119,7 @@ def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
         if info.width and info.height:
             fields += [('width', repr(info.width)), ('height', repr(info.height))]
         if info.notes:
-            fields.append(('notes', _xml_escape(info.notes)))
+            sbml_obj.setNotes(_wrap_notes_xhtml(info.notes))
     if extra_fields:
         fields += list(extra_fields)
     if not fields:
