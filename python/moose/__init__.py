@@ -548,7 +548,7 @@ def readSBML(filepath, loadpath=None, solver='gsl', validate=True):
     return model_utils.mooseReadSBML2(filepath, loadpath, solver, validate)
 
 
-def writeSBML(modelpath, filepath):
+def writeSBML(modelpath, filepath, **options):
     """Write the model under modelpath to filepath in SBML format.
 
     Thin wrapper over ``moose.io.sbml.SBMLHandler.write()``: emits
@@ -562,8 +562,13 @@ def writeSBML(modelpath, filepath):
         model path in moose e.g /model/mymodel
     filepath : str
         Path of output file.
+    **options
+        Forwarded to the writer -- ``notes`` (native SBML model notes) and
+        ``extra_annotation`` (a complete, already-namespaced model-level
+        annotation block to ride through verbatim, e.g. an application's
+        own custom-namespaced metadata) are currently recognized.
     """
-    return model_utils.mooseWriteSBML2(modelpath, filepath)
+    return model_utils.mooseWriteSBML2(modelpath, filepath, **options)
 
 
 def writeKkit(modelpath, filepath, sceneitems={}):
