@@ -34,9 +34,9 @@ def container():
 
 
 def test_all_neighbors(container):
-    neighbors = moose.neighbors('/')
+    neighbors = moose.neighbors('/', direction=moose.ALLMSG)
     names = {node.path for node in neighbors}
-    assert names == {'/Msgs', '/clock', '/classes', '/postmaster', '/test'}
+    assert names == {'/Msgs[0]', '/clock[0]', '/classes[0]', '/postmaster[0]', '/test[0]'}
 
 
 def test_incoming(container):
