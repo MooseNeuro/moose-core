@@ -119,6 +119,7 @@ def setCompartmentSolver(modelRoot, solver):
             if solver != 'ee':
                 if solver.lower() in [ 'gsl', 'runge kutta', 'lsoda' ]:
                     ksolve = moose.Ksolve(compt.path + '/ksolve')
+                    ksolve.method = solver.lower()
                 elif solver.lower() in ['gssa', 'gillespie']:
                     ksolve = moose.Gsolve(compt.path + '/gsolve')
 
