@@ -93,6 +93,16 @@ _TOKEN_RE = re.compile(r'\bx(\d+)\b')
 _MOOSE_NS = 'http://www.moose.ncbs.res.in'
 
 
+def _wrap_notes_xhtml(text):
+    """Plain text -> a valid SBML <notes> element (an XHTML fragment, as
+    the spec requires). Every SBase (species/reaction/compartment/...) has
+    its own native notes child -- this is the canonical place for
+    free-text notes, not a custom annotation field, so a file this writes
+    is directly readable by any SBML-aware tool, not just moose."""
+    escaped = _xml_escape(text).replace('\n', '<br/>')
+    return f'<notes><body xmlns="http://www.w3.org/1999/xhtml"><p>{escaped}</p></body></notes>'
+
+
 def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
     info_path = moose_path + '/info'
     fields = []
@@ -109,7 +119,7 @@ def _write_layout_annotation(sbml_obj, moose_path, extra_fields=None):
         if info.width and info.height:
             fields += [('width', repr(info.width)), ('height', repr(info.height))]
         if info.notes:
-            fields.append(('notes', _xml_escape(info.notes)))
+            sbml_obj.setNotes(_wrap_notes_xhtml(info.notes))
     if extra_fields:
         fields += list(extra_fields)
     if not fields:
@@ -718,7 +728,33 @@ def _create_groups(root, mdl):
 # ----------------------------------------------------------------------
 # public entry point
 # ----------------------------------------------------------------------
-def write(modelpath, filepath, report=None, notes=None, extra_annotation=None):
+def _set_model_history(model, created, modified, creator):
+    """Standard SBML ModelHistory (Dublin-Core RDF: dcterms:creator/
+    created/modified) -- the canonical, widely-recognized way to carry a
+    model's creation/modification timestamps, as opposed to a custom
+    annotation only moose itself understands. Requires at least one
+    ModelCreator with BOTH familyName and givenName set to be considered
+    valid by libsbml (verified directly: model.setModelHistory() fails
+    with LIBSBML_INVALID_OBJECT otherwise, even with only one of the two
+    set) and a metaid on the model (the RDF block's own rdf:about
+    anchor) -- both set here rather than left to the caller. The caller
+    (e.g. kkit-web) only ever has a single free-text creator string, not
+    separate given/family names, so the same string fills both rather
+    than guessing a split that could mangle a real name."""
+    if not model.isSetMetaId():
+        model.setMetaId('meta_' + model.getId())
+    h = libsbml.ModelHistory()
+    c = libsbml.ModelCreator()
+    c.setFamilyName(creator or 'Unknown')
+    c.setGivenName(creator or 'Unknown')
+    h.addCreator(c)
+    h.setCreatedDate(libsbml.Date(created or modified))
+    h.setModifiedDate(libsbml.Date(modified or created))
+    model.setModelHistory(h)
+
+
+def write(modelpath, filepath, report=None, notes=None, extra_annotation=None,
+          created=None, modified=None, creator=None):
     if not _moose.exists(modelpath):
         raise UnsupportedModel(f'no such moose element: {modelpath!r}')
     restoreXreacs(modelpath)  # undo any fixXreacs proxy split before mapping
@@ -799,7 +835,14 @@ def write(modelpath, filepath, report=None, notes=None, extra_annotation=None):
         # metadata (plot windows, run settings, ...) through the same
         # write() call instead of re-parsing and re-serializing the whole
         # document afterward just to splice one model-level annotation in.
+        # Must run BEFORE _set_model_history below: setAnnotation()
+        # replaces the model's whole annotation node, whereas
+        # setModelHistory() appends its own RDF block into whatever
+        # annotation node already exists (verified directly) -- the
+        # other order silently wipes the just-added ModelHistory.
         model.setAnnotation(extra_annotation)
+    if created is not None or modified is not None:
+        _set_model_history(model, created, modified, creator)
 
     if libsbml.writeSBMLToFile(doc, filepath) != 1:
         raise UnsupportedModel(f'libsbml failed to write {filepath!r}')
