@@ -51,10 +51,10 @@ def test_eval():
     i_mass = f.xindex['mass']
     i_mw = f.xindex['mw']
     f.x[i_mass].value = 1.0
-    f.x[i_mw] = 180.156  # glucose
-    expected = 3.343e21  # approx no. of molecules in 1 g glucose
+    f.x[i_mw].value = 180.156  # glucose
+    expected = 6.022e23 / 180.156  # (1 g / mw) * A, exact given these inputs
     result = f.evalResult
-    assert np.isclose(result, 3.343e21), f'Expected {expected}, got {result}'
+    assert np.isclose(result, expected), f'Expected {expected}, got {result}'
     assert (
         f.doEvalAtReinit is False
     ), 'Expected default value of `doEvalAtReinit` to be False.'

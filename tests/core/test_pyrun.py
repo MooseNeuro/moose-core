@@ -72,6 +72,7 @@ def test_sequence():
     hello_runner = moose.PyRun(f'{model.path}/Hello')
     hello_runner.initString = f"""
 import sys
+import moose
 print('Init', moose.element('{model.path}/Hello').path)
 hello_count = 0
 """

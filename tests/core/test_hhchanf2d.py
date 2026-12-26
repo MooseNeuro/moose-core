@@ -71,17 +71,17 @@ def test_complex_expr():
     # These are based on NeuroML - for some reason the A parameter is
     # double that in the paper
     mtau ='~(alpha:=1500 * exp(81 *((v - 10e-3) - (-39e-3))), beta:=1500 * exp(-66 * (v - 10e-3) - (-39e-3)), alpha + beta == 0? 0: min(1/(alpha+beta), 5e-5))'
-    mgate.tau = tau
+    mgate.tauExpr = mtau
     minf = '~(alpha:=1500 * exp(81 *((v - 10e-3) - (-39e-3))), beta:=1500 * exp(-66 * (v - 10e-3) - (-39e-3)), alpha/(alpha+beta))'
-    mgate.inf = minf
+    mgate.infExpr = minf
     htau = '~(alpha:=120*exp(((v - 10e-3) - (-0.04))/(-0.01123596)), beta:=120 * exp(((v - 10e-3) - (-0.04)) / 0.01123596), alpha + beta == 0? 0: min(1/(alpha+beta), 2.25e-4))'
-    hgate.tau = htau
+    hgate.tauExpr = htau
     hinf = '~(alpha:=120*exp(((v - 10e-3) - (-0.04))/(-0.01123596)), beta:=120 * exp(((v - 10e-3) - (-0.04)) / 0.01123596), alpha/(alpha+beta))'
-    hgate.inf = hinf
-    assert mgate.tau == mtau, 'tau not set'
-    assert mgate.inf == minf, 'inf not set'
-    assert hgate.tau == htau, 'tau not set'
-    assert hgate.inf == hinf, 'inf not set'
+    hgate.infExpr = hinf
+    assert mgate.tauExpr == mtau, 'tau not set'
+    assert mgate.infExpr == minf, 'inf not set'
+    assert hgate.tauExpr == htau, 'tau not set'
+    assert hgate.infExpr == hinf, 'inf not set'
 
     moose.ce(cwe)
     moose.delete(container)
@@ -111,13 +111,18 @@ def test_tau_inf():
     moose.delete(container)
 
 
-def test_vclamp(steptime=5.0):
+def test_vclamp(steptime=0.01):
     """Simulate a voltage clamp experiment with fixed Ca conc
 
     Parameters
     ----------
     steptime: float
         Time of the voltage step
+
+    The channel's alpha/beta rates here are O(1e3) /s, so tau = 1/(alpha+beta)
+    is at most a few ms; steptime=10ms plus a 40ms post-step settling window
+    (see `simtime` below) gives ample margin, matching the safety factor used
+    for the BK channel clamp test below.
     """
     cwe = moose.getCwe()
     container = moose.Neutral('/test')
@@ -144,7 +149,7 @@ def test_vclamp(steptime=5.0):
     capool.CaBasal = 1e-9
     moose.connect(capool, 'concOut', chan, 'concen')
     vclamp, command, commandtab = create_voltage_clamp(comp)
-    simtime = 100.0 + steptime
+    simtime = 0.04 + steptime
     # Precalculated steady state K conductance
     v_commands = [
         -75e-3,

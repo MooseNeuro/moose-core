@@ -95,7 +95,7 @@ attribs = [
     "RC",
     "RandSpike",
     "Reac",
-    "SBML",
+    "io",
     "STDPSynHandler",
     "STDPSynapse",
     "SeqSynHandler",
