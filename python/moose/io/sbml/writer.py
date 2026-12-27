@@ -741,7 +741,26 @@ def _create_rules(root, mdl):
         # (the 'reac' field also covers that role, via enzDest, but with no
         # stoichiometric effect) is written read-only, per _emit_enz/
         # _emit_mmenz below, so the rule can coexist with it.
-        has_reac = bool(p.neighbors['sub']) or bool(p.neighbors['prd'])
+        #
+        # 'sub'/'prd' are fields on the Reac/MMenz/Enz side, not on Pool --
+        # p.neighbors['sub']/['prd'] directly on a pool silently returns []
+        # but logs a stderr "Id.Field not found" warning for every single
+        # pool in the model (confirmed directly). The pool's own valid
+        # field for this is 'reac' (any Reac/MMenz connected to it at
+        # all, substrate/product/enzyme-destination alike); asking each of
+        # *those* neighbors -- which really do have sub/prd -- whether
+        # this pool is among them avoids the warning entirely. Restricted
+        # to ReacBase/EnzBase specifically: 'reac' can also return a
+        # Function's own input element (the x[i] a SUMTOTAL/general
+        # function reads this very pool through), which has neither field
+        # either, warning just the same.
+        reac_neighbors = [moose.element(n) for n in p.neighbors['reac']
+                           if moose.element(n).isA['ReacBase'] or moose.element(n).isA['EnzBase']]
+        has_reac = any(
+            p.path in {moose.element(s).path for s in n.neighbors['sub']} |
+                      {moose.element(s).path for s in n.neighbors['prd']}
+            for n in reac_neighbors
+        )
         if not rate_fns and not assign_fns:
             continue
         if has_reac:
