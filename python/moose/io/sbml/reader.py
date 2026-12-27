@@ -940,25 +940,69 @@ def _create_rules(model, ctx):
         math = rule.getMath()
         if math is None:
             continue
+
+        target, scale, _is_species = _rule_target(var, ctx)
+        if target is None:
+            ctx.report.unsupported_add(f'rule target {var!r} not found')
+            continue
+
         inputs = _Inputs(ctx)
         try:
             body = to_exprtk(math, _resolver(inputs))
         except UnsupportedMath as e:
             ctx.report.unsupported_add(f'rule for {var!r}: {e}')
             continue
-
-        target, scale, _is_species = _rule_target(var, ctx)
-        if target is None:
-            ctx.report.unsupported_add(f'rule target {var!r} not found')
-            continue
         if _spans_compartments('rule', var, _elem_compartment(target, ctx),
                                inputs, ctx):
             continue
 
         if rule.isAssignment():
-            expr = body if scale == 1.0 else f'{scale!r}*({body})'
+            # A 'kind' annotation (writer.py's own _create_rules) marks an
+            # assignment rule that came from kkit's own setConc/
+            # setConcInit convention (sum/general/stim), rather than a
+            # plain SBML one (e.g. from BioModels) -- those always
+            # reconnect via setN instead, unchanged below. kkit's
+            # convention needs a different installed expr, not just a
+            # different dest field: Stoich's own internal
+            # target.N = fn_result*NA*target.volume multiply for a
+            # setConc/setConcInit target (confirmed directly, see
+            # writer.py's own matching comment) means the N value this
+            # app would otherwise install directly (scale*body, exactly
+            # as the plain setN case below) needs dividing by that same
+            # NA*target.volume first, so Stoich's own multiply lands back
+            # on it. body itself is "the total amount this rule computes"
+            # as a single semantic value regardless of its own internal
+            # shape (sum of inputs, a general expr with its own additive
+            # constant, or a pure function of t with no species reference
+            # at all) -- scaling it as one whole quantity (rather than
+            # trying to rescale its individual x-tokens, which was tried
+            # and rejected: it only happens to cancel correctly for a
+            # pure sum, since any other term, like a general function's
+            # own additive constant, picks up writer.py's own outer
+            # *target.volume wrap -- needed there for the written SBML
+            # math to validly compute the species' own amount -- without
+            # a matching per-token factor to cancel it back out) is what
+            # keeps this correct for every shape alike. The one accepted
+            # trade-off: the installed text is this net_scale*(...) form,
+            # not kkit-web's own simple x0+x1+.../x0*2+1 shape, so a
+            # native-SBML-reloaded sum can show as a general function
+            # (describe_stim's own shape-based classifier doesn't
+            # recognize this nested form as "x0+x1+..."), and a general
+            # function's own Properties-panel expr looks unlike what the
+            # user originally typed -- cosmetic/display-only, not a
+            # simulation-correctness issue (every value here is verified
+            # numerically exact, see this plan's own round-trip tests).
+            kind = (_read_layout_annotation(rule).get('kind')
+                    if _is_species and target.isA['PoolBase'] else None)
+            if kind is not None:
+                dest_field = 'setConcInit' if target.isA['BufPool'] else 'setConc'
+                net_scale = scale / (units.AVOGADRO * target.volume)
+                expr = body if net_scale == 1.0 else f'{net_scale!r}*({body})'
+            else:
+                dest_field = 'setN'
+                expr = body if scale == 1.0 else f'{scale!r}*({body})'
             fn = _make_function(f'{target.path}/assign', expr, inputs)
-            _moose.connect(fn, 'valueOut', target, 'setN')
+            _moose.connect(fn, 'valueOut', target, dest_field)
             _apply_layout_annotation(rule, fn.path)
             ctx.report.assignment_rules += 1
         elif rule.isRate():

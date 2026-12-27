@@ -76,6 +76,7 @@ from .units import AVOGADRO
 
 _ID_RE = re.compile(r'[^A-Za-z0-9_]')
 _TOKEN_RE = re.compile(r'\bx(\d+)\b')
+_TIME_RE = re.compile(r'\bt\b')
 
 # ----------------------------------------------------------------------
 # GUI layout (position/size/color) round-trip
@@ -583,9 +584,15 @@ def _create_enz(root, mdl):
 def _is_function_driven(p):
     """True if p is the target of a rate- or assignment-driving Function
     (see _create_rules below) -- regardless of whether a rule actually gets
-    written for it (that also needs no sub/prd participation)."""
+    written for it (that also needs no sub/prd participation). setConc/
+    setConcInit are kkit's own real convention for an assignment-driving
+    Function (see _stim_field in kkit-web's moose_graph.py, verified there
+    against a genuine legacy .g-loaded SUMTOTAL) -- increment/setN cover a
+    plain n-domain assignment/rate rule instead (e.g. from BioModels)."""
     return (any(moose.element(f).isA['Function'] for f in p.neighbors['increment']) or
-            any(moose.element(f).isA['Function'] for f in p.neighbors['setN']))
+            any(moose.element(f).isA['Function'] for f in p.neighbors['setN']) or
+            any(moose.element(f).isA['Function'] for f in p.neighbors['setConc']) or
+            any(moose.element(f).isA['Function'] for f in p.neighbors['setConcInit']))
 
 
 def _emit_enz(e, enz, cplx, sub_order, sub_count, prd_order, prd_count, mdl):
@@ -692,22 +699,66 @@ def _emit_enz(e, enz, cplx, sub_order, sub_count, prd_order, prd_count, mdl):
 # Function-driven pools -> assignment / rate rules
 # ----------------------------------------------------------------------
 def _function_inputs(fn):
-    """The elements feeding fn's x0, x1, ... variables, in x-index order --
-    each x[i] is fed by exactly one 'nOut'->'input' connection (see
-    reader.py's _Inputs / _make_function)."""
-    inputs = []
-    for i in range(fn.numVars):
-        neigh = moose.element(fn.x[i]).neighbors['input']
-        inputs.append(moose.element(neigh[0]) if neigh else None)
-    return inputs
+    """The elements feeding fn's x0, x1, ... variables, in x-index order.
+    fn's own "x" is a single shared data element, not a vec of numVars
+    separate ones -- moose.element(fn.x[i]).neighbors['input'] returns
+    the SAME full connection list regardless of i (verified directly;
+    same quirk kkit-web's own moose_graph.py._function_inputs already
+    works around, see its own matching comment), so every input pool is
+    read back off one single query instead, in message/connection order
+    -- relying on that order matching x-index order the same way
+    reader.py's own _make_function relies on it when first wiring these
+    connections (enumerate(inputs.order) in slot order)."""
+    if fn.numVars == 0:
+        return []
+    x = moose.element(fn.path + '/x')
+    return [moose.element(n) for n in x.neighbors['input']]
+
+
+def _classify_kind(fn, scale=None):
+    """"sum"/"general"/"stim" -- mirrors kkit-web's own describe_stim
+    classification (moose_graph.py's _is_plain_sum_expr), re-derived here
+    rather than imported since writer.py has no dependency on that
+    separate application. A Function whose own *installed* expr is
+    exactly "x0+x1+...+x(n-1)" (n = however many inputs are actually
+    wired) is a summation function (kkit's Sigma icon, never
+    user-editable); n==0 is a genuine stimulus/pure function of t;
+    anything else is a user-authored general function. Written as a
+    small annotation (see _create_rules below) since a plain
+    AssignmentRule's math has no way to carry this distinction on its
+    own -- round-tripping it is what lets a reloaded model still show
+    the right icon/editability.
+
+    `scale`, when given (a setConc/setConcInit target's NA*volume -- see
+    _create_rules' own matching comment), accounts for the one additional
+    wrinkle this check has to see past: such a target's *installed*
+    fn.expr isn't the clean "x0+x1+..." shape a setN-driven sum's is, but
+    "(x0/scale)+(x1/scale)+..." -- kkit-web's own set_func_expr/
+    _scale_func_expr pre-divides every x-token by this same factor before
+    installing it, to compensate for Stoich's own internal NA*volume
+    multiply back out (see _create_rules' own formula comment) -- so a
+    sum driving one of these fields still needs recognizing in its
+    scaled, not clean, form."""
+    n = sum(1 for x in _function_inputs(fn) if x is not None)
+    if n == 0:
+        return 'stim'
+    term = (lambda i: f'x{i}') if scale is None else (lambda i: f'(x{i}/{scale!r})')
+    if fn.expr.replace(' ', '') == '+'.join(term(i) for i in range(n)):
+        return 'sum'
+    return 'general'
 
 
 def _function_formula(fn, mdl):
     """Substitute x0,x1,... in fn.expr with the connected pool's amount*NA
-    (matching the 'nOut' push convention -- see module docstring), returning
-    a formula string, or None if some input is unwritten or unresolved."""
+    (matching the 'nOut' push convention -- see module docstring), and t
+    (moose's own time token) with SBML's dedicated time symbol -- plain
+    'parseL3Formula(t)' yields a dangling AST_NAME identifier reference
+    instead (verified directly), since nothing in the model is actually
+    named 't'; 'parseL3Formula(time)' is what yields the real
+    AST_NAME_TIME csymbol. Returns a formula string, or None if some
+    input is unwritten or unresolved."""
     inputs = _function_inputs(fn)
-    expr = fn.expr
+    expr = _TIME_RE.sub('time', fn.expr)
 
     def sub(m):
         i = int(m.group(1))
@@ -733,8 +784,19 @@ def _create_rules(root, mdl):
             continue
         rate_fns = [moose.element(f) for f in p.neighbors['increment']
                     if moose.element(f).isA['Function']]
-        assign_fns = [moose.element(f) for f in p.neighbors['setN']
-                      if moose.element(f).isA['Function']]
+        # (Function, dest field) pairs -- setConc/setConcInit is kkit's
+        # own real convention (see _is_function_driven's own matching
+        # comment); setN covers a plain n-domain assignment instead (e.g.
+        # from BioModels). Both are assignment-style; kkit has no
+        # rate-rule equivalent in the conc domain at all.
+        assign_srcs = (
+            [(moose.element(f), 'setN') for f in p.neighbors['setN']
+             if moose.element(f).isA['Function']] +
+            [(moose.element(f), 'setConc') for f in p.neighbors['setConc']
+             if moose.element(f).isA['Function']] +
+            [(moose.element(f), 'setConcInit') for f in p.neighbors['setConcInit']
+             if moose.element(f).isA['Function']]
+        )
         # Only a genuine stoichiometric reactant/product (sub/prd) of some
         # Reac/MMenz is a real conflict with a rule (SBML forbids a species
         # from being both) -- a pool that's ONLY ever used as an *enzyme*
@@ -761,18 +823,22 @@ def _create_rules(root, mdl):
                       {moose.element(s).path for s in n.neighbors['prd']}
             for n in reac_neighbors
         )
-        if not rate_fns and not assign_fns:
+        if not rate_fns and not assign_srcs:
             continue
         if has_reac:
             mdl.report.unsupported_add(
                 f'pool {p.path!r} is both a reaction participant and Function-driven; '
                 'the Function contribution was not written')
             continue
-        if rate_fns and assign_fns:
+        if rate_fns and assign_srcs:
             mdl.report.unsupported_add(
                 f'pool {p.path!r} has both a rate- and assignment-driving Function; '
                 'only the rate rule was written')
-            assign_fns = []
+            assign_srcs = []
+        elif len(assign_srcs) > 1:
+            mdl.report.unsupported_add(
+                f'pool {p.path!r} has more than one assignment-driving Function; '
+                'only the first was written')
 
         sid = mdl.species_id[p.path]
         species = mdl.sbml.getSpecies(sid)
@@ -793,11 +859,21 @@ def _create_rules(root, mdl):
             species.setConstant(False)
             _write_glyph_and_style(rule, rate_fns[0].path, mdl)
             mdl.report.rate_rules += 1
-        elif assign_fns:
-            formula = _function_formula(assign_fns[0], mdl)
+        elif assign_srcs:
+            fn, dest_field = assign_srcs[0]
+            formula = _function_formula(fn, mdl)
             if formula is None:
                 continue
-            formula = f'({formula})/{AVOGADRO!r}'  # n -> amount
+            if dest_field == 'setN':
+                formula = f'({formula})/{AVOGADRO!r}'  # n -> amount
+            else:
+                # setConc/setConcInit: Stoich's own internal
+                # target.N = fn_result(x_i=raw N) * NA * target.volume
+                # (verified directly, Phase 1 of the AssignmentRule plan)
+                # -- amount = N/NA, so the NA cancels and only the
+                # target's own volume multiply remains, in place of the
+                # setN case's /AVOGADRO above.
+                formula = f'({formula})*{p.volume!r}'
             rule = mdl.sbml.createAssignmentRule()
             rule.setVariable(sid)
             math = libsbml.parseL3Formula(formula)
@@ -808,7 +884,10 @@ def _create_rules(root, mdl):
             rule.setMath(math)
             species.setBoundaryCondition(True)
             species.setConstant(False)
-            _write_glyph_and_style(rule, assign_fns[0].path, mdl)
+            _write_glyph_and_style(rule, fn.path, mdl)
+            if dest_field != 'setN':
+                scale = AVOGADRO * p.volume
+                _write_extra_annotation(rule, [('kind', _classify_kind(fn, scale))])
             mdl.report.assignment_rules += 1
 
 
