@@ -68,6 +68,23 @@ const Cinfo* Annotator::initCinfo()
 			&Annotator::getTextColor
 		);
 
+		static ValueFinfo< Annotator, bool > flipped(
+			"flipped",
+			"Whether this object's icon is displayed left/right-flipped "
+			"(swaps substrate/product or in/out connection sides) in the Gui",
+			&Annotator::setFlipped,
+			&Annotator::getFlipped
+		);
+
+		static ValueFinfo< Annotator, string > parentSide(
+			"parentSide",
+			"Which edge ('top' or 'bottom') this object's structural link "
+			"to its parent attaches on, for an Enz or ConcChan icon in the "
+			"Gui. Empty string if never explicitly set.",
+			&Annotator::setParentSide,
+			&Annotator::getParentSide
+		);
+
 		static ValueFinfo< Annotator, string > icon(
 			"icon",
 			"A string to specify icon to use for display",
@@ -107,6 +124,8 @@ const Cinfo* Annotator::initCinfo()
 		&notes,	// Value
 		&color,	// Value
 		&textColor,	// Value
+		&flipped,
+		&parentSide,
 		&icon,	// Value
 		&solver,
 		&runtime,
@@ -131,6 +150,7 @@ static const Cinfo* annotatorCinfo = Annotator::initCinfo();
 Annotator::Annotator()
 	: x_( 0.0 ), y_( 0.0 ), z_( 0.0 ), height_(0.0), width_( 0.0 ),
 		notes_( "" ), color_( "white" ), textColor_( "black" ),
+		flipped_( false ), parentSide_( "" ),
 		icon_( "sphere" ),solver_( "ee"),runtime_(100.0),dirpath_(""),modeltype_("")
 {
 	;
@@ -214,6 +234,26 @@ string Annotator::getTextColor() const
 void Annotator::setTextColor( string v )
 {
 	textColor_ = v;
+}
+
+bool Annotator::getFlipped() const
+{
+	return flipped_;
+}
+
+void Annotator::setFlipped( bool v )
+{
+	flipped_ = v;
+}
+
+string Annotator::getParentSide() const
+{
+	return parentSide_;
+}
+
+void Annotator::setParentSide( string v )
+{
+	parentSide_ = v;
 }
 
 string Annotator::getIcon() const

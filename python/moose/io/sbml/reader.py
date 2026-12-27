@@ -28,9 +28,11 @@ class SBMLValidationError(Exception):
 
 
 # ----------------------------------------------------------------------
-# GUI layout (position/color) round-trip -- see writer.py's own matching
-# comment on _write_layout_annotation/_MOOSE_NS for the shape and
-# backward-compatibility rationale.
+# GUI layout (position/size/color) round-trip -- current writer.py emits
+# standard Layout/Render (see its own _create_glyph/_write_style); this
+# old custom-annotation shape is kept read-only, as a fallback for a file
+# saved before that migration (still used for 'enzComplex', which has no
+# canonical home either way -- see writer.py's _write_extra_annotation).
 # ----------------------------------------------------------------------
 def _read_layout_annotation(sbml_obj):
     """{'xCord': '1.0', 'yCord': ..., 'bgColor': ..., ...} from a
@@ -73,25 +75,109 @@ def _read_notes_text(sbml_obj):
         m.group(1).replace('<br/>', '\n'), {'&quot;': '"', '&apos;': "'"})
 
 
+def _find_glyph(sbml_obj):
+    """The Layout-package glyph representing sbml_obj in its own model's
+    first Layout, or None if there isn't one (a file saved before the
+    Layout/Render migration, or by a tool that doesn't write Layout at
+    all) -- see writer.py's own matching _create_glyph for the write
+    side and why each SBML type maps to the glyph kind it does."""
+    model = sbml_obj.getModel()
+    if model is None:
+        return None
+    lplug = model.getPlugin('layout')
+    if lplug is None or lplug.getNumLayouts() == 0:
+        return None
+    layout = lplug.getLayout(0)
+    typecode = sbml_obj.getTypeCode()
+    sid = sbml_obj.getId() if sbml_obj.isSetId() else None
+    if typecode == libsbml.SBML_COMPARTMENT and sid:
+        for i in range(layout.getNumCompartmentGlyphs()):
+            g = layout.getCompartmentGlyph(i)
+            if g.getCompartmentId() == sid:
+                return g
+    elif typecode == libsbml.SBML_SPECIES and sid:
+        for i in range(layout.getNumSpeciesGlyphs()):
+            g = layout.getSpeciesGlyph(i)
+            if g.getSpeciesId() == sid:
+                return g
+    elif typecode == libsbml.SBML_REACTION and sid:
+        for i in range(layout.getNumReactionGlyphs()):
+            g = layout.getReactionGlyph(i)
+            if g.getReactionId() == sid:
+                return g
+    else:
+        metaid = sbml_obj.getMetaId() if sbml_obj.isSetMetaId() else None
+        for i in range(layout.getNumGeneralGlyphs()):
+            g = layout.getGeneralGlyph(i)
+            if sid and g.isSetReferenceId() and g.getReferenceId() == sid:
+                return g
+            if metaid and g.isSetMetaIdRef() and g.getMetaIdRef() == metaid:
+                return g
+    return None
+
+
+def _find_style(sbml_obj, glyph_id):
+    """The Render-package Style whose idList names glyph_id, or None."""
+    layout = sbml_obj.getModel().getPlugin('layout').getLayout(0)
+    rplug = layout.getPlugin('render')
+    if rplug is None:
+        return None
+    for i in range(rplug.getNumLocalRenderInformationObjects()):
+        ri = rplug.getListOfLocalRenderInformation().get(i)
+        for j in range(ri.getNumLocalStyles()):
+            style = ri.getLocalStyle(j)
+            if style.isInIdList(glyph_id):
+                return style
+    return None
+
+
 def _apply_layout_annotation(sbml_obj, moose_path):
     fields = _read_layout_annotation(sbml_obj)
     notes_text = _read_notes_text(sbml_obj)
-    if not fields and not notes_text:
+    glyph = _find_glyph(sbml_obj)
+    if not fields and not notes_text and glyph is None:
         return
     info = _moose.Annotator(moose_path + '/info')
     if notes_text:
         info.notes = notes_text
-    if 'xCord' in fields:
-        info.x = float(fields['xCord'])
-    if 'yCord' in fields:
-        info.y = float(fields['yCord'])
-    if 'bgColor' in fields:
-        info.color = fields['bgColor']
-    if 'textColor' in fields:
-        info.textColor = fields['textColor']
-    if 'width' in fields and 'height' in fields:
-        info.width = float(fields['width'])
-        info.height = float(fields['height'])
+    if glyph is not None:
+        bb = glyph.getBoundingBox()
+        info.x = bb.getX()
+        info.y = bb.getY()
+        info.width = bb.getWidth()
+        info.height = bb.getHeight()
+        style = _find_style(sbml_obj, glyph.getId())
+        if style is not None:
+            rg = style.getGroup()
+            if rg.isSetFillColor():
+                info.color = rg.getFillColor()
+            if rg.isSetStroke():
+                info.textColor = rg.getStroke()
+            if style.isSetName():
+                # 'flip=1;side=top' -- see writer.py's own _write_style
+                # comment for why this rides on the plain Style 'name'
+                # attribute rather than RenderGroup's broken 'transform'.
+                for token in style.getName().split(';'):
+                    key, _, value = token.partition('=')
+                    if key == 'flip':
+                        info.flipped = value == '1'
+                    elif key == 'side':
+                        info.parentSide = value
+    else:
+        # Fall back to the old custom moose:xCord/yCord/... annotation --
+        # a file saved before the Layout/Render migration still restores
+        # correctly here.
+        if 'xCord' in fields:
+            info.x = float(fields['xCord'])
+        if 'yCord' in fields:
+            info.y = float(fields['yCord'])
+        if 'bgColor' in fields:
+            info.color = fields['bgColor']
+        if 'textColor' in fields:
+            info.textColor = fields['textColor']
+        if 'width' in fields and 'height' in fields:
+            info.width = float(fields['width'])
+            info.height = float(fields['height'])
     if fields.get('enzComplex') == '1':
         # No Enz element exists to nest this pool under post-reload (see
         # writer.py's matching comment) -- kkit-web's own is_enz_complex()

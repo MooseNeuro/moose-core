@@ -34,6 +34,10 @@ class Annotator
 		void setColor( string v );
 		string getTextColor() const;
 		void setTextColor( string v );
+		bool getFlipped() const;
+		void setFlipped( bool v );
+		string getParentSide() const;
+		void setParentSide( string v );
 		string getIcon() const;
 		void setIcon( string v );
 		string getSolver() const;
@@ -54,6 +58,8 @@ class Annotator
 		string notes_;
 		string color_;
 		string textColor_;
+		bool flipped_;
+		string parentSide_;
 		string icon_;
 		string solver_;
 		double runtime_;
