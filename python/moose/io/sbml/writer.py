@@ -107,16 +107,16 @@ def _wrap_notes_xhtml(text):
     return f'<notes><body xmlns="http://www.w3.org/1999/xhtml"><p>{escaped}</p></body></notes>'
 
 
-def _any_colored(root):
-    """True if ANY object anywhere under root has a GUI color set -- used
-    once, up front, to decide whether the 'render' package needs
-    registering at all (same gating pattern as 'spatial'/'groups'
-    already use for their own conditional needs)."""
+def _any_colored_or_flipped(root):
+    """True if ANY object anywhere under root has a GUI color, flip, or
+    parentSide state set -- used once, up front, to decide whether the
+    'render' package needs registering at all (same gating pattern as
+    'spatial'/'groups' already use for their own conditional needs)."""
     for elem in _moose.wildcardFind(root.path + '/##'):
         info_path = moose.element(elem).path + '/info'
         if _moose.exists(info_path):
             info = moose.element(info_path)
-            if info.color or info.textColor:
+            if info.color or info.textColor or info.flipped or info.parentSide:
                 return True
     return False
 
@@ -197,12 +197,20 @@ def _add_species_reference_glyphs(glyph, reaction, mdl):
     return added
 
 
-def _write_style(mdl, glyph_id, bg_color, text_color):
-    """fill = bgColor, stroke = textColor on a RenderGroup Style keyed to
-    glyph_id -- one shared LocalRenderInformation block per model (made
-    lazily, on the first object that actually has a color), since nearly
-    every real kkit-web model either has no colors set anywhere or has
-    many, never just one."""
+def _write_style(mdl, glyph_id, bg_color, text_color, flipped, parent_side):
+    """fill = bgColor, stroke = textColor, name = a small 'flip=.../
+    side=...' state tag, all on one RenderGroup Style keyed to glyph_id --
+    one shared LocalRenderInformation block per model (made lazily, on
+    the first object that actually needs one), since nearly every real
+    kkit-web model either needs no styles at all or many, never just one.
+
+    The tag is a plain Style.setName() string rather than RenderGroup's
+    own 'transform' attribute (the textbook SBML-spec place for an
+    orientation flip, a 2D affine matrix) because that attribute is
+    broken in this libsbml build: the value reads back correctly
+    in-memory but serializes to XML as "nan,nan,..." (confirmed
+    directly). setName() is a plain SBase string attribute with no such
+    issue."""
     if mdl.render_info is None:
         rplug = mdl.layout.getPlugin('render')
         mdl.render_info = rplug.createLocalRenderInformation()
@@ -210,6 +218,11 @@ def _write_style(mdl, glyph_id, bg_color, text_color):
     style = mdl.render_info.createLocalStyle()
     style.setId(mdl.ids.make('style_' + glyph_id))
     style.addId(glyph_id)
+    if flipped or parent_side:
+        tag = f'flip={int(bool(flipped))}'
+        if parent_side:
+            tag += f';side={parent_side}'
+        style.setName(tag)
     group = style.createGroup()
     if bg_color:
         group.setFill(bg_color)
@@ -239,8 +252,8 @@ def _write_glyph_and_style(sbml_obj, moose_path, mdl):
     # group that never had an explicit size.
     glyph.setBoundingBox(libsbml.BoundingBox(
         mdl.layout_ns, glyph.getId() + '_bb', info.x, info.y, info.width, info.height))
-    if info.color or info.textColor:
-        _write_style(mdl, glyph.getId(), info.color, info.textColor)
+    if info.color or info.textColor or info.flipped or info.parentSide:
+        _write_style(mdl, glyph.getId(), info.color, info.textColor, info.flipped, info.parentSide)
 
 
 def _write_extra_annotation(sbml_obj, extra_fields):
@@ -909,7 +922,7 @@ def write(modelpath, filepath, report=None, notes=None, extra_annotation=None,
     # 'groups' below) -- 'layout' is registered unconditionally: almost
     # every real kkit-web model has position data on nearly everything,
     # and an unused Layout block (zero glyphs) is harmless either way.
-    has_colors = _any_colored(root)
+    has_colors = _any_colored_or_flipped(root)
     xmlns = libsbml.SBMLNamespaces(3, 1)
     # Registered unconditionally (unlike 'spatial'/'groups'/'render',
     # which are real libsbml packages with their own plugins, gated

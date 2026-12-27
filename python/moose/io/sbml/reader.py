@@ -153,6 +153,16 @@ def _apply_layout_annotation(sbml_obj, moose_path):
                 info.color = rg.getFillColor()
             if rg.isSetStroke():
                 info.textColor = rg.getStroke()
+            if style.isSetName():
+                # 'flip=1;side=top' -- see writer.py's own _write_style
+                # comment for why this rides on the plain Style 'name'
+                # attribute rather than RenderGroup's broken 'transform'.
+                for token in style.getName().split(';'):
+                    key, _, value = token.partition('=')
+                    if key == 'flip':
+                        info.flipped = value == '1'
+                    elif key == 'side':
+                        info.parentSide = value
     else:
         # Fall back to the old custom moose:xCord/yCord/... annotation --
         # a file saved before the Layout/Render migration still restores
